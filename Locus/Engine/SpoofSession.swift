@@ -54,8 +54,8 @@ enum SpeedUnit: String, CaseIterable, Identifiable {
     /// Multiply meters/second by this to get the display unit.
     var perMetersPerSecond: Double { self == .kmh ? 3.6 : 2.2369362921 }
 
-    var sliderRange: ClosedRange<Double> { self == .kmh ? 1...150 : 1...95 }
-    var presets: [Double] { self == .kmh ? [5, 10, 25, 50, 80, 110] : [3, 6, 15, 30, 50, 70] }
+    var sliderRange: ClosedRange<Double> { self == .kmh ? 1...1000 : 1...620 }
+    var presets: [Double] { self == .kmh ? [5, 10, 25, 50, 80, 110, 200, 500, 1000] : [3, 6, 15, 30, 50, 70, 120, 200, 400, 600] }
 
     func fromMetersPerSecond(_ value: Double) -> Double { value * perMetersPerSecond }
     func toMetersPerSecond(_ value: Double) -> Double { value / perMetersPerSecond }
@@ -136,7 +136,7 @@ final class SpoofSession: ObservableObject {
     private let defaults = UserDefaults.standard
 
     private static let minSpeed: CLLocationSpeed = 0.25   // ~1 km/h
-    private static let maxSpeed: CLLocationSpeed = 45     // ~160 km/h
+    private static let maxSpeed: CLLocationSpeed = 30_000 // ~108,000 km/h (typed speeds)
 
     init() {
         favorites = SavedPlace.load(key: favoritesKey)
@@ -267,36 +267,51 @@ final class SpoofSession: ObservableObject {
         guard pairing.hasPairingFile, coordinates.count >= 2 else { return }
         routeTask?.cancel()
         stopJoystick()
+
+        // Cumulative distance along the path, so we can move by (speed x time)
+        // and stay accurate at any speed.
+        var cumulative: [CLLocationDistance] = [0]
+        for (a, b) in zip(coordinates, coordinates.dropFirst()) {
+            let d = CLLocation(latitude: a.latitude, longitude: a.longitude)
+                .distance(from: CLLocation(latitude: b.latitude, longitude: b.longitude))
+            cumulative.append(cumulative[cumulative.count - 1] + d)
+        }
+        let total = cumulative[cumulative.count - 1]
+        guard total > 0 else { return }
+
         routeTask = Task { [weak self] in
             guard let self else { return }
-            var previous = coordinates[0]
             await MainActor.run {
-                self.apply(previous, pairing: pairing, markRecent: true)
+                self.apply(coordinates[0], pairing: pairing, markRecent: true)
             }
-            for next in coordinates.dropFirst() {
+            var traveled: CLLocationDistance = 0
+            var segment = 0
+            var lastTick = Date()
+            while traveled < total, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
                 if Task.isCancelled { break }
-                let distance = CLLocation(latitude: previous.latitude, longitude: previous.longitude)
-                    .distance(from: CLLocation(latitude: next.latitude, longitude: next.longitude))
-                // Read the speed per segment so changes in the selector apply live.
+                let now = Date()
+                let dt = now.timeIntervalSince(lastTick)
+                lastTick = now
+                // Read the speed every tick so changes in the selector apply live.
                 let speed = await MainActor.run {
                     max(Self.minSpeed, self.currentSpeed * self.variation(0.12))
                 }
-                let stepMeters: CLLocationDistance = min(30, max(4, speed * 0.5))
-                let steps = max(1, Int(ceil(distance / stepMeters)))
-                let delay = (distance / Double(steps)) / speed
-                for i in 1...steps {
-                    if Task.isCancelled { break }
-                    let t = Double(i) / Double(steps)
-                    let coord = CLLocationCoordinate2D(
-                        latitude: previous.latitude + (next.latitude - previous.latitude) * t,
-                        longitude: previous.longitude + (next.longitude - previous.longitude) * t
-                    )
-                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                    await MainActor.run {
-                        self.apply(coord, pairing: pairing, markRecent: false)
-                    }
+                traveled = min(total, traveled + speed * dt)
+                while segment < cumulative.count - 2, cumulative[segment + 1] < traveled {
+                    segment += 1
                 }
-                previous = next
+                let segLength = cumulative[segment + 1] - cumulative[segment]
+                let t = segLength > 0 ? (traveled - cumulative[segment]) / segLength : 1
+                let a = coordinates[segment]
+                let b = coordinates[segment + 1]
+                let coord = CLLocationCoordinate2D(
+                    latitude: a.latitude + (b.latitude - a.latitude) * t,
+                    longitude: a.longitude + (b.longitude - a.longitude) * t
+                )
+                await MainActor.run {
+                    self.apply(coord, pairing: pairing, markRecent: false)
+                }
             }
         }
     }

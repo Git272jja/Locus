@@ -92,12 +92,25 @@ struct SpeedControls: View {
     @EnvironmentObject private var session: SpoofSession
     var routeDistance: CLLocationDistance = 0
 
+    @State private var typedSpeed = ""
+    @FocusState private var typing: Bool
+
     private var unit: SpeedUnit { session.speedUnit }
 
+    /// Log-scale slider (0...1) so low speeds stay easy to dial in while still reaching the top.
     private var sliderBinding: Binding<Double> {
         Binding(
-            get: { unit.fromMetersPerSecond(session.currentSpeed) },
-            set: { session.setCustomSpeed(unit.toMetersPerSecond($0)) }
+            get: {
+                let range = unit.sliderRange
+                let value = min(max(unit.fromMetersPerSecond(session.currentSpeed), range.lowerBound), range.upperBound)
+                return log(value / range.lowerBound) / log(range.upperBound / range.lowerBound)
+            },
+            set: { t in
+                let range = unit.sliderRange
+                var value = range.lowerBound * pow(range.upperBound / range.lowerBound, t)
+                value = value < 100 ? value.rounded() : (value / 5).rounded() * 5
+                session.setCustomSpeed(unit.toMetersPerSecond(value))
+            }
         )
     }
 
@@ -112,7 +125,7 @@ struct SpeedControls: View {
                     .foregroundStyle(session.isCustomSpeed ? LocusTheme.accentSecondary : .secondary)
             }
 
-            Slider(value: sliderBinding, in: unit.sliderRange, step: 1)
+            Slider(value: sliderBinding, in: 0...1)
                 .tint(LocusTheme.accent)
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -129,6 +142,16 @@ struct SpeedControls: View {
                     }
                 }
                 .padding(.vertical, 2)
+            }
+
+            HStack {
+                TextField("Type any speed (\(unit.label))", text: $typedSpeed)
+                    .keyboardType(.decimalPad)
+                    .focused($typing)
+                Button("Set") { applyTypedSpeed() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(LocusTheme.accent)
+                    .disabled(parsedTypedSpeed == nil)
             }
 
             Picker("Unit", selection: $session.speedUnit) {
@@ -150,6 +173,20 @@ struct SpeedControls: View {
                 }
             }
         }
+    }
+
+    private var parsedTypedSpeed: Double? {
+        let cleaned = typedSpeed.replacingOccurrences(of: ",", with: ".")
+            .trimmingCharacters(in: .whitespaces)
+        guard let value = Double(cleaned), value > 0 else { return nil }
+        return value
+    }
+
+    private func applyTypedSpeed() {
+        guard let value = parsedTypedSpeed else { return }
+        session.setCustomSpeed(unit.toMetersPerSecond(value))
+        typedSpeed = ""
+        typing = false
     }
 
     private func chip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -192,7 +229,7 @@ struct SpeedSheet: View {
             List {
                 SpeedControls()
                 Section {
-                    Text("Applies to routes and the joystick. Changes take effect immediately, even while a route is playing. Switching Walk / Run / Cycle / Drive returns to Auto.")
+                    Text("Applies to routes and the joystick. The slider goes to 1000 km/h; type a number to go faster. Changes take effect immediately, even while a route is playing. Switching Walk / Run / Cycle / Drive returns to Auto.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
